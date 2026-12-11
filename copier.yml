@@ -65,7 +65,7 @@ _tasks:
       uv run prek install
       {% if use_dvc %}
       uv add "dvc[ssh]"
-      test -d .dvc || uv run dvc init --no-scm
+      test -d .dvc || uv run dvc init
       uv run dvc config core.analytics false
       uv run dvc remote add -d -f ts01 "ssh://ts01.pik-potsdam.de{{ dvc_ts01_remote_path }}"
       {% if dvc_ts01_user %}
