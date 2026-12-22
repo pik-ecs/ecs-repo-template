@@ -1,6 +1,7 @@
 projectname:
   type: str
   help: What is your project name
+  validator: "{% if not projectname|regex_search('^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$') %}Use letters, digits, '-', '_' and '.' only, starting and ending with a letter or digit (a valid Python distribution name){% endif %}"
 
 packagename:
   type: str
@@ -56,14 +57,14 @@ primary_host:
 github_repo:
   type: str
   help: "GitHub repository as owner/name"
-  default: "pik-ecs/{{ _copier_answers.projectname | replace(' ', '-') }}"
+  default: "pik-ecs/{{ _copier_answers.projectname }}"
   when: "{{ mirror }}"
   validator: "{% if not github_repo|regex_search('^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$') %}Expected owner/name, e.g. pik-ecs/my-project{% endif %}"
 
 gitlab_repo:
   type: str
   help: "PIK GitLab repository as group/name (subgroups allowed)"
-  default: "mcc-apsis/{{ _copier_answers.projectname | replace(' ', '-') }}"
+  default: "mcc-apsis/{{ _copier_answers.projectname }}"
   when: "{{ mirror }}"
   validator: "{% if not gitlab_repo|regex_search('^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$') %}Expected group/name, e.g. mcc-apsis/my-project{% endif %}"
 

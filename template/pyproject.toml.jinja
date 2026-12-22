@@ -4,7 +4,7 @@ requires = [ "hatch-vcs", "hatchling" ]
 
 [project]
 name = "{{projectname}}"
-description = "{{project_description}}"
+description = {% if '"' in project_description and "'" not in project_description %}'{{ project_description }}'{% else %}"{{ project_description | replace('\\', '\\\\') | replace('"', '\\"') }}"{% endif %}
 requires-python = ">={{python_version}}"
 classifiers = [
   "Programming Language :: Python :: 3 :: Only",
