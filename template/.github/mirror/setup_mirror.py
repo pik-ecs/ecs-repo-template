@@ -29,6 +29,11 @@ mirror as a deploy key with write access, and stores the private key as the prim
 GITLAB_MIRROR_KEY secret. Each run replaces the key pair. If the primary has commits,
 the script then starts the workflow once.
 
+For a GitLab primary, a GitLab push mirror pushes to GitHub over SSH. The script creates
+or updates the push mirror with GitHub's published host keys, and adds the public key
+GitLab generates for it to the GitHub mirror as a deploy key with write access. If the
+primary has commits, the script then starts the push mirror once.
+
 Tokens are read from $GITHUB_TOKEN or $GH_TOKEN and from $GITLAB_TOKEN, falling back to
 the GitHub CLI (gh) and the GitLab CLI (glab) where those are installed.
 """
@@ -242,6 +247,23 @@ def github_rest(method: str, endpoint: str, data: dict | None = None) -> dict | 
     )
     result = send(request, "GitHub")
     if result is not None and not isinstance(result, dict):
+        fail(f"GitHub returned an unexpected response for {endpoint}.")
+    return result
+
+
+def github_list(endpoint: str) -> list[dict]:
+    """Fetch a GitHub REST list endpoint, up to 100 entries."""
+    request = urllib.request.Request(
+        f"https://api.github.com/{endpoint}?per_page=100",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {github_token()}",
+            "User-Agent": USER_AGENT,
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    result = send(request, "GitHub")
+    if not isinstance(result, list):
         fail(f"GitHub returned an unexpected response for {endpoint}.")
     return result
 
@@ -494,8 +516,77 @@ def configure_github_to_gitlab(primary: Repository, clone: Repository) -> None:
     )
 
 
-def start_sync(primary: Repository) -> None:
-    """Run the mirror workflow once on the primary's default branch."""
+def find_push_mirror(primary: Repository, clone: Repository) -> dict | None:
+    """Return the GitLab primary's push mirror to the clone, if there is one."""
+    mirrors = gitlab_list(f"projects/{encoded(primary.path)}/remote_mirrors")
+    return next((mirror for mirror in mirrors if clone.matches(mirror["url"])), None)
+
+
+def configure_gitlab_to_github(primary: Repository, clone: Repository) -> None:
+    """Set up GitLab's push mirror and its deploy key on the GitHub mirror."""
+    meta = github_rest("GET", "meta")
+    if meta is None:
+        fail("Could not read GitHub's SSH host keys from its meta API.")
+    settings = {
+        "auth_method": "ssh_public_key",
+        "enabled": True,
+        "host_keys": meta["ssh_keys"],
+        "keep_divergent_refs": False,
+        "only_protected_branches": False,
+    }
+    mirrors_endpoint = f"projects/{encoded(primary.path)}/remote_mirrors"
+    mirror = find_push_mirror(primary, clone)
+    if mirror is None:
+        url = f"ssh://git@github.com/{clone.path}.git"
+        mirror = gitlab_api("POST", mirrors_endpoint, {"url": url, **settings})
+    else:
+        mirror = gitlab_api("PUT", f"{mirrors_endpoint}/{mirror['id']}", settings)
+    if mirror is None:
+        fail(f"Could not create or update the push mirror of {primary.web_url}.")
+    found = gitlab_api("GET", f"{mirrors_endpoint}/{mirror['id']}/public_key")
+    if found is None:
+        fail(f"Could not read the push mirror's public key from {primary.web_url}.")
+    public_key = found["public_key"].strip()
+
+    keys_endpoint = f"repos/{clone.path}/keys"
+    ours = [
+        key
+        for key in github_list(keys_endpoint)
+        if key["title"] == deploy_key_title(primary)
+    ]
+    keep = next(
+        (
+            key
+            for key in ours
+            if key["key"].split()[:2] == public_key.split()[:2] and not key["read_only"]
+        ),
+        None,
+    )
+    for key in ours:
+        if key is not keep:
+            github_rest("DELETE", f"{keys_endpoint}/{key['id']}")
+    if keep is None:
+        github_rest(
+            "POST",
+            keys_endpoint,
+            {"title": deploy_key_title(primary), "key": public_key, "read_only": False},
+        )
+    print(
+        f"Set up the push mirror of {primary.web_url} with a deploy key on "
+        f"{clone.web_url}."
+    )
+
+
+def start_sync(primary: Repository, clone: Repository) -> None:
+    """Sync the mirror once, through the workflow or GitLab's push mirror."""
+    if primary.host == "gitlab":
+        mirror = find_push_mirror(primary, clone)
+        if mirror is None:
+            fail(f"{primary.web_url} has no push mirror to {clone.web_url}.")
+        endpoint = f"projects/{encoded(primary.path)}/remote_mirrors/{mirror['id']}"
+        gitlab_request("POST", f"{endpoint}/sync")
+        print(f"Started the push mirror of {primary.web_url}.")
+        return
     repository = github_rest("GET", f"repos/{primary.path}")
     if repository is None:
         fail(f"GitHub has no repository {primary.path} your token can see.")
@@ -613,10 +704,12 @@ def main() -> int:
     ensure_clone(clone, primary)
     if primary.host == "github":
         configure_github_to_gitlab(primary, clone)
+    else:
+        configure_gitlab_to_github(primary, clone)
     if needs_push:
         push_to_origin()
-    elif primary.host == "github":
-        start_sync(primary)
+    else:
+        start_sync(primary, clone)
     return 0
 
 
