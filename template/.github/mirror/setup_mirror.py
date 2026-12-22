@@ -14,6 +14,12 @@ The primary repository must be public. If it does not exist, the script offers t
 create it as a public repository (--create answers yes without asking), adds it as the
 'origin' remote, and pushes the current branch and all tags at the end.
 
+The mirror repository on the other host is created as a public repository if it does
+not exist. An existing one must be public and hold no commits outside the primary's
+history, because mirroring overwrites it. The script describes the mirror as read-only,
+adds the 'mirror' topic, and switches off issues and the wiki on both hosts, projects
+on GitHub and merge requests on GitLab.
+
 Tokens are read from $GITHUB_TOKEN or $GH_TOKEN and from $GITLAB_TOKEN, falling back to
 the GitHub CLI (gh) and the GitLab CLI (glab) where those are installed.
 """
@@ -27,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -63,6 +70,26 @@ mutation($input: CreateRepositoryInput!) {
   createRepository(input: $input) { repository { url } }
 }
 """
+FIND_GITHUB_SETTINGS = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    id
+    repositoryTopics(first: 100) { nodes { topic { name } } }
+  }
+}
+"""
+UPDATE_GITHUB_REPO = """
+mutation($input: UpdateRepositoryInput!) {
+  updateRepository(input: $input) { repository { url } }
+}
+"""
+UPDATE_GITHUB_TOPICS = """
+mutation($input: UpdateTopicsInput!) {
+  updateTopics(input: $input) { repository { url } }
+}
+"""
+MIRROR_TOPIC = "mirror"
+NO_PROMPT = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
 
 @dataclass(frozen=True)
@@ -108,9 +135,13 @@ def fail(message: str) -> NoReturn:
     sys.exit(1)
 
 
-def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def git(
+    *args: str, check: bool = True, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """Run git and return the completed process."""
-    result = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+    result = subprocess.run(
+        ["git", *args], capture_output=True, text=True, check=False, env=env
+    )
     if check and result.returncode != 0:
         fail(f"git {' '.join(args)} failed:\n{result.stderr.strip()}")
     return result
@@ -250,6 +281,113 @@ def create_public(repo: Repository, description: str) -> None:
     )
 
 
+def mirror_description(primary: Repository) -> str:
+    """Return the description given to the clone."""
+    return f"Read-only mirror of {primary.web_url}"
+
+
+def mark_clone(clone: Repository, primary: Repository) -> None:
+    """Describe the clone as a mirror, add the topic, and switch off issues."""
+    if clone.host == "github":
+        owner, name = clone.path.split("/", 1)
+        found = github_graphql(FIND_GITHUB_SETTINGS, {"owner": owner, "name": name})
+        repository = found["repository"]
+        topics = {
+            node["topic"]["name"] for node in repository["repositoryTopics"]["nodes"]
+        }
+        settings = {
+            "repositoryId": repository["id"],
+            "description": mirror_description(primary),
+            "homepageUrl": primary.web_url,
+            "hasIssuesEnabled": False,
+            "hasWikiEnabled": False,
+            "hasProjectsEnabled": False,
+        }
+        github_graphql(UPDATE_GITHUB_REPO, {"input": settings})
+        topic_input = {
+            "repositoryId": repository["id"],
+            "topicNames": sorted(topics | {MIRROR_TOPIC}),
+        }
+        github_graphql(UPDATE_GITHUB_TOPICS, {"input": topic_input})
+        return
+    project = gitlab_api("GET", f"projects/{encoded(clone.path)}")
+    if project is None:
+        fail(f"PIK GitLab has no project '{clone.path}' your token can see.")
+    gitlab_api(
+        "PUT",
+        f"projects/{encoded(clone.path)}",
+        {
+            "description": mirror_description(primary),
+            "topics": sorted({*project["topics"], MIRROR_TOPIC}),
+            "issues_access_level": "disabled",
+            "merge_requests_access_level": "disabled",
+            "wiki_access_level": "disabled",
+        },
+    )
+
+
+def foreign_commits(clone: Repository, primary: Repository) -> list[str]:
+    """List commits on the clone that are in neither the primary nor this repository."""
+    toplevel = git("rev-parse", "--show-toplevel").stdout.strip()
+    with tempfile.TemporaryDirectory() as scratch:
+        git("init", "--quiet", "--bare", scratch)
+        sources = {
+            "local": toplevel,
+            "primary": f"{primary.web_url}.git",
+            "clone": f"{clone.web_url}.git",
+        }
+        for namespace, source in sources.items():
+            git(
+                "-C",
+                scratch,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                source,
+                f"+refs/heads/*:refs/{namespace}/heads/*",
+                f"+refs/tags/*:refs/{namespace}/tags/*",
+                env=NO_PROMPT,
+            )
+        log = git(
+            "-C",
+            scratch,
+            "log",
+            "--oneline",
+            "--glob=refs/clone/*",
+            "--not",
+            "--glob=refs/local/*",
+            "--glob=refs/primary/*",
+        )
+        return log.stdout.splitlines()
+
+
+def ensure_clone(clone: Repository, primary: Repository) -> None:
+    """Create the clone if needed, check its history, and mark it as a mirror."""
+    state = lookup(clone)
+    if state is None:
+        create_public(clone, mirror_description(primary))
+        print(f"Created {clone.web_url}")
+    elif not state.public:
+        fail(
+            f"{clone.web_url} exists but is not public. "
+            "Make it public or delete it, then run this again."
+        )
+    elif state.empty:
+        print(f"Mirror {clone.web_url} exists and is empty.")
+    else:
+        foreign = foreign_commits(clone, primary)
+        if foreign:
+            listing = "\n  ".join(foreign[:10])
+            fail(
+                f"{clone.web_url} has {len(foreign)} commits that are in neither "
+                f"{primary.web_url} nor this repository, and mirroring would "
+                f"delete them:\n  {listing}"
+            )
+        print(f"Mirror {clone.web_url} exists and holds only the primary's history.")
+    mark_clone(clone, primary)
+    print(f"Marked {clone.web_url} as a read-only mirror of {primary.web_url}.")
+
+
 def confirm(question: str, *, assume_yes: bool) -> bool:
     """Ask a yes/no question; a closed input counts as no."""
     if assume_yes:
@@ -319,7 +457,7 @@ def push_to_origin() -> None:
 
 
 def main() -> int:
-    """Check or create the primary repository, then push to it if it is empty."""
+    """Set up the primary and the mirror, then push to the primary if it is empty."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -340,12 +478,14 @@ def main() -> int:
     primary = Repository(
         config["primary_host"], config[f"{config['primary_host']}_repo"]
     )
+    clone = Repository(clone_host, config[f"{clone_host}_repo"])
     print(f"Primary: {primary.web_url}")
-    print(f"Mirror:  {Repository(clone_host, config[f'{clone_host}_repo']).web_url}")
+    print(f"Mirror:  {clone.web_url}")
 
     needs_push = ensure_primary(
         primary, config["description"], create=args.create, https=args.https
     )
+    ensure_clone(clone, primary)
     if needs_push:
         push_to_origin()
     return 0
