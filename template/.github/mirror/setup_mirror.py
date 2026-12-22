@@ -35,12 +35,12 @@ push mirror with GitHub's published host keys, and adds the public key GitLab ge
 for it to the GitHub mirror as a deploy key with write access. If the primary has
 commits, the script then starts the push mirror once.
 
-Only the deploy key the mirror is pushed with may change the mirror's refs. On a GitHub
-mirror, two rulesets block creating, updating and deleting all branches and all tags
-for everyone except deploy keys. On a GitLab mirror, every other protection rule is
-removed, all branches are protected with push and force push allowed only for the
-deploy key, and all tags are protected with creation allowed only for the deploy key.
-These settings are applied before the first sync starts.
+The script then makes the mirror read-only, before the first sync starts. On a GitHub
+mirror, two rulesets block creating, updating and deleting all branches and all tags for
+everyone except deploy keys. On a GitLab mirror, every other protection rule is removed,
+all branches are protected with push and force push allowed only for the deploy key, and
+all tags are protected with creation allowed only for the deploy key. GitLab also lets
+the account that created the deploy key push, which is the account the script runs with.
 
 Tokens are read from $GITHUB_TOKEN or $GH_TOKEN and from $GITLAB_TOKEN, falling back to
 the GitHub CLI (gh) and the GitLab CLI (glab) where those are installed.
@@ -678,7 +678,8 @@ def protect_gitlab_clone(clone: Repository, primary: Repository) -> None:
         },
     )
     print(
-        f"Only the mirror's deploy key can push branches and tags to {clone.web_url}."
+        "Only the mirror's deploy key and the account that created it can push "
+        f"to {clone.web_url}."
     )
 
 
