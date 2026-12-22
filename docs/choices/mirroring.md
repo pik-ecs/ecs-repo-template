@@ -1,23 +1,38 @@
 # Mirroring between GitHub and PIK GitLab
 
 We keep public projects on both GitHub and PIK GitLab.
-GitHub is easier for people outside PIK to contribute to, and our data catalogue finds projects through the `mcc-apsis` group on GitLab.
+GitHub is easier for people outside PIK to contribute to, but PIK GitLab is run by our own IT colleagues on our own infrastructure.
+Putting things on GitHub makes our work more discoverable from the outside world, whereas PIK GitLab may make our work easier to find for our PIK colleagues.
 
-One of the two is the **primary**, where all work happens.
-The other is a **read-only mirror**, which is updated automatically.
-The README of each project names both.
+To avoid conflicting versions of software, we designate
 
-Only public projects can be mirrored for now.
+- One of the two as the **primary** remote, where all work happens;
+- And the other as a **read-only mirror**, which is updated automatically.
+
+The README contains a note explaining which is the primary source, and the repo template helps to ensure that mirroring works automatically, and that nothing can be accidentally pushed to the read-only mirror instead of the primary version.
+
+This currently only works for public projects.
 
 ## Choosing the primary
 
-The template asks four questions:
+When running copier, the template asks four questions:
 
 - `mirror`: whether to mirror the project at all (default: yes). Answer no for private projects.
 - `primary_host`: which host is the primary (default: GitHub).
 - `github_repo` and `gitlab_repo`: where the project is on each host.
 
 ## Setting up the mirror
+
+The setup script needs access to both hosts.
+The easiest way is to install their command line tools, [`gh`](https://cli.github.com/) and [`glab`](https://docs.gitlab.com/cli/), and log in once:
+
+```
+gh auth login
+glab auth login --hostname gitlab.pik-potsdam.de
+```
+
+Alternatively, create a token for [GitHub](https://github.com/settings/tokens/new?scopes=repo,workflow&description=mirror-setup) (scopes `repo` and `workflow`) and for [GitLab](https://gitlab.pik-potsdam.de/-/user_settings/personal_access_tokens?name=mirror-setup&scopes=api) (scope `api`), and set them as the environment variables `GITHUB_TOKEN` and `GITLAB_TOKEN` in the terminal where you run the script.
+The [GitHub](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) and [GitLab](https://gitlab.pik-potsdam.de/help/user/profile/personal_access_tokens.md) documentation explain how tokens work.
 
 After your first commit, run
 
@@ -39,16 +54,8 @@ Use `--create` to create the primary without being asked, and `--ssh` if you con
 Without `--ssh`, the script sets up `origin` with an HTTPS address, so you don't need an SSH key.
 If your project already has an `origin` remote, the script keeps it.
 
-You need access to both hosts:
-
-- **GitHub**: a `GITHUB_TOKEN` environment variable (classic token with the `repo` and `workflow` scopes), or the GitHub CLI if you have it installed.
-- **GitLab**: a `GITLAB_TOKEN` environment variable (token with the `api` scope), or the GitLab CLI if you have it installed.
-
-The script uses these tokens for the first push too, but it does not save them for git.
-When you push over HTTPS yourself, git needs its own login:
-
-- With the GitHub CLI, run `gh auth setup-git` once to use its login for GitHub.
-- Otherwise, git asks for your username and password. Enter a token as the password. Git for Windows and git on macOS usually remember it.
+The script logs in to git for the first push only.
+For your own pushes over HTTPS, run `gh auth setup-git` once (GitHub only), or enter a token when git asks for your password.
 
 ## What is mirrored
 
