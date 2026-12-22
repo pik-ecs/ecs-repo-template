@@ -1,0 +1,37 @@
+name: mirror to GitLab
+
+on:
+  push:
+  delete:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: mirror-to-gitlab
+  cancel-in-progress: true
+
+jobs:
+  mirror:
+    if: {% raw %}${{ !github.event.repository.fork }}{% endraw %}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLAB_URL: git@gitlab.pik-potsdam.de:{{ gitlab_repo }}.git
+      GITLAB_HOST_KEY: gitlab.pik-potsdam.de ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIyPOP+s/sanB6HeXZjE9U3zjePqiOfr4qZgighxWx44
+      MIRROR_KEY: {% raw %}${{ secrets.GITLAB_MIRROR_KEY }}{% endraw %}
+    steps:
+      - name: Push branches and tags to GitLab
+        shell: bash
+        run: |
+          if [ -z "$MIRROR_KEY" ]; then
+            echo "::error::Secret GITLAB_MIRROR_KEY is not set, so nothing is pushed to $GITLAB_URL"
+            exit 1
+          fi
+          install -d -m 700 ~/.ssh
+          install -m 600 /dev/null ~/.ssh/mirror_key
+          printf '%s\n' "$MIRROR_KEY" > ~/.ssh/mirror_key
+          printf '%s\n' "$GITLAB_HOST_KEY" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/mirror_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git clone --mirror "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" repo
+          git -C repo push --prune "$GITLAB_URL" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
