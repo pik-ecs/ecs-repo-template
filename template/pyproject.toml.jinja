@@ -21,7 +21,7 @@ dependencies = []
 dev = [
   "prek>=0.5.12",
   "ruff>=0.15.22",
-  "ty>=0.0.94",
+  "ty>=1",
 ]
 
 [tool.hatch]
@@ -45,3 +45,4 @@ lint.select = [
 
 [tool.ty]
 environment.python-version = "{{ python_version }}"
+project-manager.script = "uv"
