@@ -2,6 +2,8 @@ name: mirror to GitLab
 
 on:
   push:
+    branches: [main]
+    tags: ["**"]
   delete:
   workflow_dispatch:
 
@@ -13,11 +15,7 @@ concurrency:
 
 jobs:
   mirror:
-    if: >-
-      {% raw %}${{ !github.event.repository.fork
-      && (github.event_name != 'push'
-      || github.ref_type == 'tag'
-      || github.ref_name == github.event.repository.default_branch) }}{% endraw %}
+    if: {% raw %}${{ !github.event.repository.fork }}{% endraw %}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
