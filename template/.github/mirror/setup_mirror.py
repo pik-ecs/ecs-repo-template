@@ -34,6 +34,13 @@ or updates the push mirror with GitHub's published host keys, and adds the publi
 GitLab generates for it to the GitHub mirror as a deploy key with write access. If the
 primary has commits, the script then starts the push mirror once.
 
+Only the deploy key the mirror is pushed with may change the mirror's refs. On a GitHub
+mirror, two rulesets block creating, updating and deleting all branches and all tags
+for everyone except deploy keys. On a GitLab mirror, every other protection rule is
+removed, all branches are protected with push and force push allowed only for the
+deploy key, and all tags are protected with creation allowed only for the deploy key.
+These settings are applied before the first sync starts.
+
 Tokens are read from $GITHUB_TOKEN or $GH_TOKEN and from $GITLAB_TOKEN, falling back to
 the GitHub CLI (gh) and the GitLab CLI (glab) where those are installed.
 """
@@ -103,6 +110,24 @@ mutation($input: UpdateRepositoryInput!) {
 UPDATE_GITHUB_TOPICS = """
 mutation($input: UpdateTopicsInput!) {
   updateTopics(input: $input) { repository { url } }
+}
+"""
+FIND_GITHUB_RULESETS = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    id
+    rulesets(first: 100) { nodes { id name } }
+  }
+}
+"""
+CREATE_GITHUB_RULESET = """
+mutation($input: CreateRepositoryRulesetInput!) {
+  createRepositoryRuleset(input: $input) { ruleset { databaseId } }
+}
+"""
+UPDATE_GITHUB_RULESET = """
+mutation($input: UpdateRepositoryRulesetInput!) {
+  updateRepositoryRuleset(input: $input) { ruleset { databaseId } }
 }
 """
 MIRROR_TOPIC = "mirror"
@@ -577,6 +602,83 @@ def configure_gitlab_to_github(primary: Repository, clone: Repository) -> None:
     )
 
 
+def mirror_ruleset(target: str) -> dict:
+    """Return a ruleset that leaves all refs of one type to deploy keys."""
+    return {
+        "name": f"read-only mirror ({'branches' if target == 'BRANCH' else 'tags'})",
+        "target": target,
+        "enforcement": "ACTIVE",
+        "conditions": {"refName": {"include": ["~ALL"], "exclude": []}},
+        "bypassActors": [{"deployKey": True, "bypassMode": "ALWAYS"}],
+        "rules": [
+            {"type": "CREATION"},
+            {
+                "type": "UPDATE",
+                "parameters": {"update": {"updateAllowsFetchAndMerge": False}},
+            },
+            {"type": "DELETION"},
+        ],
+    }
+
+
+def protect_github_clone(clone: Repository) -> None:
+    """Create or update the rulesets that make the GitHub mirror read-only."""
+    owner, name = clone.path.split("/", 1)
+    found = github_graphql(FIND_GITHUB_RULESETS, {"owner": owner, "name": name})
+    repository = found["repository"]
+    existing = {node["name"]: node["id"] for node in repository["rulesets"]["nodes"]}
+    for target in ("BRANCH", "TAG"):
+        ruleset = mirror_ruleset(target)
+        if ruleset["name"] in existing:
+            update = {"repositoryRulesetId": existing[ruleset["name"]], **ruleset}
+            github_graphql(UPDATE_GITHUB_RULESET, {"input": update})
+        else:
+            create = {"sourceId": repository["id"], **ruleset}
+            github_graphql(CREATE_GITHUB_RULESET, {"input": create})
+    print(f"Only deploy keys can change branches and tags on {clone.web_url}.")
+
+
+def protect_gitlab_clone(clone: Repository, primary: Repository) -> None:
+    """Replace the GitLab mirror's protection rules with deploy-key-only rules."""
+    project = f"projects/{encoded(clone.path)}"
+    key = next(
+        (
+            key
+            for key in gitlab_list(f"{project}/deploy_keys")
+            if key["title"] == deploy_key_title(primary)
+        ),
+        None,
+    )
+    if key is None:
+        fail(f"{clone.web_url} has no deploy key titled '{deploy_key_title(primary)}'.")
+    for kind in ("protected_branches", "protected_tags"):
+        for rule in gitlab_list(f"{project}/{kind}"):
+            gitlab_request("DELETE", f"{project}/{kind}/{encoded(rule['name'])}")
+    gitlab_api(
+        "POST",
+        f"{project}/protected_branches",
+        {
+            "name": "*",
+            "push_access_level": 0,
+            "merge_access_level": 0,
+            "allow_force_push": True,
+            "allowed_to_push": [{"deploy_key_id": key["id"]}],
+        },
+    )
+    gitlab_api(
+        "POST",
+        f"{project}/protected_tags",
+        {
+            "name": "*",
+            "create_access_level": 0,
+            "allowed_to_create": [{"deploy_key_id": key["id"]}],
+        },
+    )
+    print(
+        f"Only the mirror's deploy key can push branches and tags to {clone.web_url}."
+    )
+
+
 def start_sync(primary: Repository, clone: Repository) -> None:
     """Sync the mirror once, through the workflow or GitLab's push mirror."""
     if primary.host == "gitlab":
@@ -706,6 +808,10 @@ def main() -> int:
         configure_github_to_gitlab(primary, clone)
     else:
         configure_gitlab_to_github(primary, clone)
+    if clone.host == "github":
+        protect_github_clone(clone)
+    else:
+        protect_gitlab_clone(clone, primary)
     if needs_push:
         push_to_origin()
     else:
