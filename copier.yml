@@ -39,6 +39,34 @@ dvc_ts01_user:
   when: "{{ use_dvc }}"
   help: "SSH username for ts01 (leave blank to use current system user)"
 
+mirror:
+  type: bool
+  help: "Mirror this repository between GitHub and PIK GitLab? (public repositories only for now)"
+  default: true
+
+primary_host:
+  type: str
+  help: "Which host holds the canonical repository? The other host gets a read-only mirror."
+  default: github
+  choices:
+    GitHub: github
+    PIK GitLab: gitlab
+  when: "{{ mirror }}"
+
+github_repo:
+  type: str
+  help: "GitHub repository as owner/name"
+  default: "pik-ecs/{{ _copier_answers.projectname | replace(' ', '-') }}"
+  when: "{{ mirror }}"
+  validator: "{% if not github_repo|regex_search('^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$') %}Expected owner/name, e.g. pik-ecs/my-project{% endif %}"
+
+gitlab_repo:
+  type: str
+  help: "PIK GitLab repository as group/name (subgroups allowed)"
+  default: "mcc-apsis/{{ _copier_answers.projectname | replace(' ', '-') }}"
+  when: "{{ mirror }}"
+  validator: "{% if not gitlab_repo|regex_search('^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$') %}Expected group/name, e.g. mcc-apsis/my-project{% endif %}"
+
 use_vscode:
   type: bool
   help: "Do you use VSCode? (if yes write standard config)"
