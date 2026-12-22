@@ -35,12 +35,20 @@ The script
 
 If the mirror exists and has commits that are not in the primary, the script stops, because the sync would delete them.
 
-Use `--create` to create the primary without being asked, and `--https` if you connect to git over HTTPS instead of SSH.
+Use `--create` to create the primary without being asked, and `--ssh` if you connect to git over SSH.
+Without `--ssh`, the script sets up `origin` with an HTTPS address, so you don't need an SSH key.
+If your project already has an `origin` remote, the script keeps it.
 
 You need access to both hosts:
 
 - **GitHub**: a `GITHUB_TOKEN` environment variable (classic token with the `repo` and `workflow` scopes), or the GitHub CLI if you have it installed.
 - **GitLab**: a `GITLAB_TOKEN` environment variable (token with the `api` scope), or the GitLab CLI if you have it installed.
+
+The script uses these tokens for the first push too, but it does not save them for git.
+When you push over HTTPS yourself, git needs its own login:
+
+- With the GitHub CLI, run `gh auth setup-git` once to use its login for GitHub.
+- Otherwise, git asks for your username and password. Enter a token as the password. Git for Windows and git on macOS usually remember it.
 
 ## What is mirrored
 

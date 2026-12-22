@@ -11,11 +11,13 @@ The primary host and both repository paths are read from mirror.json next to thi
 script, which Copier renders from the project's answers. Run from anywhere inside the
 project after the first commit:
 
-    uv run .github/mirror/setup_mirror.py [--create] [--https]
+    uv run .github/mirror/setup_mirror.py [--create] [--ssh]
 
 The primary repository must be public. If it does not exist, the script offers to
 create it as a public repository (--create answers yes without asking), adds it as the
-'origin' remote, and pushes the current branch and all tags at the end.
+'origin' remote, and pushes the current branch and all tags at the end. The remote gets
+an HTTPS address unless --ssh is given; an existing 'origin' is kept. Over HTTPS, this
+first push uses the token described below, which is not saved in the git configuration.
 
 The mirror repository on the other host is created as a public repository if it does
 not exist. An existing one must be public and hold no commits outside the primary's
@@ -47,6 +49,7 @@ the GitHub CLI (gh) and the GitLab CLI (glab) where those are installed.
 """
 
 import argparse
+import base64
 import contextlib
 import functools
 import json
@@ -73,8 +76,8 @@ USER_AGENT = "ecs-repo-template setup_mirror.py"
 
 GITHUB_AUTH_HELP = """\
 No GitHub token found. Either:
-  - set GITHUB_TOKEN to a personal access token allowed to create and administer
-    repositories in the target organisation, or
+  - set GITHUB_TOKEN to a classic personal access token with the 'repo' and 'workflow'
+    scopes, created at https://github.com/settings/tokens, or
   - install the GitHub CLI (https://cli.github.com/) and run `gh auth login`."""
 
 GITLAB_AUTH_HELP = f"""\
@@ -82,6 +85,12 @@ No GitLab token found. Either:
   - set GITLAB_TOKEN to a personal access token with the 'api' scope, created at
     https://{GITLAB_DOMAIN}/-/user_settings/personal_access_tokens, or
   - install the GitLab CLI and run `glab auth login --hostname {GITLAB_DOMAIN}`."""
+
+GITHUB_WORKFLOW_HELP = """\
+GitHub refused the push because your token may not add workflow files. Either:
+  - add the 'workflow' scope to the token in GITHUB_TOKEN, or
+  - if you use the GitHub CLI, run `gh auth refresh --scopes workflow`.
+Then run this script again."""
 
 FIND_GITHUB_REPO = """
 query($owner: String!, $name: String!) {
@@ -155,11 +164,11 @@ class Repository:
         """Return the repository's web address."""
         return f"https://{self.domain}/{self.path}"
 
-    def remote_url(self, *, https: bool) -> str:
-        """Return the address git pushes to, over SSH unless https is set."""
-        if https:
-            return f"{self.web_url}.git"
-        return f"git@{self.domain}:{self.path}.git"
+    def remote_url(self, *, ssh: bool) -> str:
+        """Return the address git pushes to, over HTTPS unless ssh is set."""
+        if ssh:
+            return f"git@{self.domain}:{self.path}.git"
+        return f"{self.web_url}.git"
 
     def matches(self, url: str) -> bool:
         """Check whether a git remote address points at this repository."""
@@ -739,7 +748,7 @@ def check_origin(primary: Repository) -> None:
 
 
 def ensure_primary(
-    primary: Repository, description: str, *, create: bool, https: bool
+    primary: Repository, description: str, *, create: bool, ssh: bool
 ) -> bool:
     """Check or create the primary and set 'origin'; return whether it needs a push."""
     check_origin(primary)
@@ -763,18 +772,42 @@ def ensure_primary(
     else:
         print(f"Primary {primary.web_url} exists and is public.")
     if origin_url() is None:
-        git("remote", "add", "origin", primary.remote_url(https=https))
-        print(f"Added remote 'origin' -> {primary.remote_url(https=https)}")
+        git("remote", "add", "origin", primary.remote_url(ssh=ssh))
+        print(f"Added remote 'origin' -> {primary.remote_url(ssh=ssh)}")
     return state.empty
 
 
-def push_to_origin() -> None:
-    """Push the current branch and all tags to 'origin'."""
+def push_environment(primary: Repository) -> dict[str, str]:
+    """Return an environment in which git uses the API token for HTTPS pushes."""
+    if primary.host == "github":
+        login = f"x-access-token:{github_token()}"
+    else:
+        login = f"oauth2:{gitlab_token()}"
+    index = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    return {
+        **NO_PROMPT,
+        "GIT_CONFIG_COUNT": str(index + 1),
+        f"GIT_CONFIG_KEY_{index}": f"http.https://{primary.domain}/.extraHeader",
+        f"GIT_CONFIG_VALUE_{index}": (
+            f"Authorization: Basic {base64.b64encode(login.encode()).decode()}"
+        ),
+    }
+
+
+def push_to_origin(primary: Repository) -> None:
+    """Push the current branch and all tags to 'origin', which is the primary."""
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD", check=False)
     if branch.returncode != 0:
         fail("HEAD is detached; check out a branch and run this again.")
-    git("push", "--set-upstream", "origin", branch.stdout.strip())
-    git("push", "origin", "--tags")
+    env = push_environment(primary)
+    push = git(
+        "push", "--set-upstream", "origin", branch.stdout.strip(), check=False, env=env
+    )
+    if push.returncode != 0:
+        if "without `workflow" in push.stderr:
+            fail(GITHUB_WORKFLOW_HELP)
+        fail(f"Pushing to {primary.web_url} failed:\n{push.stderr.strip()}")
+    git("push", "origin", "--tags", env=env)
     print(f"Pushed {branch.stdout.strip()} and all tags to origin.")
 
 
@@ -789,9 +822,9 @@ def main() -> int:
         help="create the primary repository without asking if it does not exist",
     )
     parser.add_argument(
-        "--https",
+        "--ssh",
         action="store_true",
-        help="use an HTTPS address for a new 'origin' remote (default: SSH)",
+        help="use an SSH address for a new 'origin' remote (default: HTTPS)",
     )
     args = parser.parse_args()
 
@@ -805,7 +838,7 @@ def main() -> int:
     print(f"Mirror:  {clone.web_url}")
 
     needs_push = ensure_primary(
-        primary, config["description"], create=args.create, https=args.https
+        primary, config["description"], create=args.create, ssh=args.ssh
     )
     ensure_clone(clone, primary)
     if primary.host == "github":
@@ -817,7 +850,7 @@ def main() -> int:
     else:
         protect_gitlab_clone(clone, primary)
     if needs_push:
-        push_to_origin()
+        push_to_origin(primary)
     else:
         start_sync(primary, clone)
     return 0
