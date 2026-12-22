@@ -1,6 +1,9 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["pynacl>=1.5"]
+#
+# [tool.uv]
+# exclude-newer = "P5D"
 # ///
 """Set up this project's read-only mirror between GitHub and PIK GitLab.
 
@@ -19,6 +22,12 @@ not exist. An existing one must be public and hold no commits outside the primar
 history, because mirroring overwrites it. The script describes the mirror as read-only,
 adds the 'mirror' topic, and switches off issues and the wiki on both hosts, projects
 on GitHub and merge requests on GitLab.
+
+For a GitHub primary, the workflow .github/workflows/mirror-to-gitlab.yml pushes to the
+mirror. The script generates an SSH key pair with ssh-keygen, adds the public key to the
+mirror as a deploy key with write access, and stores the private key as the primary's
+GITLAB_MIRROR_KEY secret. Each run replaces the key pair. If the primary has commits,
+the script then starts the workflow once.
 
 Tokens are read from $GITHUB_TOKEN or $GH_TOKEN and from $GITLAB_TOKEN, falling back to
 the GitHub CLI (gh) and the GitLab CLI (glab) where those are installed.
@@ -41,6 +50,9 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import NoReturn
+
+from nacl.encoding import Base64Encoder
+from nacl.public import PublicKey, SealedBox
 
 GITLAB_DOMAIN = "gitlab.pik-potsdam.de"
 USER_AGENT = "ecs-repo-template setup_mirror.py"
@@ -89,6 +101,8 @@ mutation($input: UpdateTopicsInput!) {
 }
 """
 MIRROR_TOPIC = "mirror"
+MIRROR_KEY_NAME = "GITLAB_MIRROR_KEY"
+MIRROR_WORKFLOW = "mirror-to-gitlab.yml"
 NO_PROMPT = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
 
@@ -212,7 +226,29 @@ def github_graphql(query: str, variables: dict) -> dict:
     return result["data"]
 
 
-def gitlab_api(method: str, endpoint: str, data: dict | None = None) -> dict | None:
+def github_rest(method: str, endpoint: str, data: dict | None = None) -> dict | None:
+    """Call the GitHub REST API; return the decoded JSON, or None for a 404."""
+    request = urllib.request.Request(
+        f"https://api.github.com/{endpoint}",
+        data=json.dumps(data).encode() if data is not None else None,
+        method=method,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {github_token()}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    result = send(request, "GitHub")
+    if result is not None and not isinstance(result, dict):
+        fail(f"GitHub returned an unexpected response for {endpoint}.")
+    return result
+
+
+def gitlab_request(
+    method: str, endpoint: str, data: dict | None = None
+) -> dict | list | None:
     """Call the PIK GitLab REST API; return the decoded JSON, or None for a 404."""
     request = urllib.request.Request(
         f"https://{GITLAB_DOMAIN}/api/v4/{endpoint}",
@@ -220,8 +256,21 @@ def gitlab_api(method: str, endpoint: str, data: dict | None = None) -> dict | N
         method=method,
         headers={"PRIVATE-TOKEN": gitlab_token(), "Content-Type": "application/json"},
     )
-    result = send(request, "GitLab")
+    return send(request, "GitLab")
+
+
+def gitlab_api(method: str, endpoint: str, data: dict | None = None) -> dict | None:
+    """Call an endpoint that returns one object, or None for a 404."""
+    result = gitlab_request(method, endpoint, data)
     if result is not None and not isinstance(result, dict):
+        fail(f"GitLab returned an unexpected response for {endpoint}.")
+    return result
+
+
+def gitlab_list(endpoint: str) -> list[dict]:
+    """Fetch a GitLab list endpoint, up to 100 entries."""
+    result = gitlab_request("GET", f"{endpoint}?per_page=100")
+    if not isinstance(result, list):
         fail(f"GitLab returned an unexpected response for {endpoint}.")
     return result
 
@@ -388,6 +437,82 @@ def ensure_clone(clone: Repository, primary: Repository) -> None:
     print(f"Marked {clone.web_url} as a read-only mirror of {primary.web_url}.")
 
 
+def generate_key_pair(comment: str) -> tuple[str, str]:
+    """Generate an ed25519 key pair with ssh-keygen; return (private, public)."""
+    if not shutil.which("ssh-keygen"):
+        fail("ssh-keygen not found. Install the OpenSSH client and run this again.")
+    with tempfile.TemporaryDirectory() as scratch:
+        key = Path(scratch) / "mirror_key"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", key],
+            capture_output=True,
+            check=True,
+        )
+        return key.read_text(), key.with_suffix(".pub").read_text().strip()
+
+
+def set_github_secret(repo: Repository, name: str, value: str) -> None:
+    """Store an Actions secret, sealed with the repository's public key."""
+    key = github_rest("GET", f"repos/{repo.path}/actions/secrets/public-key")
+    if key is None:
+        fail(f"Could not read the Actions secrets key of {repo.web_url}.")
+    sealed = SealedBox(PublicKey(key["key"].encode(), Base64Encoder)).encrypt(
+        value.encode(), Base64Encoder
+    )
+    github_rest(
+        "PUT",
+        f"repos/{repo.path}/actions/secrets/{name}",
+        {"encrypted_value": sealed.decode(), "key_id": key["key_id"]},
+    )
+
+
+def deploy_key_title(primary: Repository) -> str:
+    """Return the title of the deploy key the mirror is pushed with."""
+    return f"Mirror push from {primary.web_url}"
+
+
+def configure_github_to_gitlab(primary: Repository, clone: Repository) -> None:
+    """Give the mirror workflow a fresh deploy key on the GitLab mirror."""
+    private_key, public_key = generate_key_pair(deploy_key_title(primary))
+    keys_endpoint = f"projects/{encoded(clone.path)}/deploy_keys"
+    stale = [
+        key["id"]
+        for key in gitlab_list(keys_endpoint)
+        if key["title"] == deploy_key_title(primary)
+    ]
+    gitlab_api(
+        "POST",
+        keys_endpoint,
+        {"title": deploy_key_title(primary), "key": public_key, "can_push": True},
+    )
+    set_github_secret(primary, MIRROR_KEY_NAME, private_key)
+    for key_id in stale:
+        gitlab_request("DELETE", f"{keys_endpoint}/{key_id}")
+    print(
+        f"Added a deploy key to {clone.web_url} and stored its private key as "
+        f"the {MIRROR_KEY_NAME} secret of {primary.web_url}."
+    )
+
+
+def start_sync(primary: Repository) -> None:
+    """Run the mirror workflow once on the primary's default branch."""
+    repository = github_rest("GET", f"repos/{primary.path}")
+    if repository is None:
+        fail(f"GitHub has no repository {primary.path} your token can see.")
+    dispatched = github_rest(
+        "POST",
+        f"repos/{primary.path}/actions/workflows/{MIRROR_WORKFLOW}/dispatches",
+        {"ref": repository["default_branch"]},
+    )
+    if dispatched is None:
+        print(
+            f"{MIRROR_WORKFLOW} is not on {repository['default_branch']} yet, "
+            "so the first sync runs with the next push."
+        )
+    else:
+        print(f"Started {MIRROR_WORKFLOW} on {primary.web_url}.")
+
+
 def confirm(question: str, *, assume_yes: bool) -> bool:
     """Ask a yes/no question; a closed input counts as no."""
     if assume_yes:
@@ -486,8 +611,12 @@ def main() -> int:
         primary, config["description"], create=args.create, https=args.https
     )
     ensure_clone(clone, primary)
+    if primary.host == "github":
+        configure_github_to_gitlab(primary, clone)
     if needs_push:
         push_to_origin()
+    elif primary.host == "github":
+        start_sync(primary)
     return 0
 
 
