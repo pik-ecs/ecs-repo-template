@@ -7,6 +7,9 @@ uvx copier copy gh:pik-ecs/ecs-repo-template --trust my-new-project
 Projects come with an optional, one-command [protected `main` branch](choices/branch-protection.md)
 for when they're on GitHub.
 
+Public projects can be [mirrored between GitHub and PIK GitLab](choices/mirroring.md),
+with one script that sets up both repositories.
+
 ## Background what is this?
 
 This is a living template for repositories in the ECS group.

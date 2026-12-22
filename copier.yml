@@ -128,6 +128,12 @@ _message_after_copy: |
     uv run .github/rulesets/protect.py
   (what that does: https://pik-ecs.github.io/ecs-repo-template/choices/branch-protection/)
 
+  {% if mirror %}
+  🔁 Mirroring: after the first commit, set up both repositories and the sync:
+    uv run .github/mirror/setup_mirror.py
+  (what that does: https://pik-ecs.github.io/ecs-repo-template/choices/mirroring/)
+  {% endif %}
+
   {% if use_dvc %}
   📦 DVC Storage Configured:
     - Default remote: ts01
