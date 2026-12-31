@@ -31,7 +31,7 @@ REV_COMMENT = re.compile(r'rev:\s*"?[0-9a-f]{40}"?\s*#v?([\w.]+)')
 ANSWERS = {
     "projectname": "demo-project",
     "packagename": "demo_project",
-    "project_description": "demo project",
+    "project_description": 'A "demo" project with a \\ backslash',
     "python_version": "3.13",
     "use_dvc": True,
     "use_vscode": True,

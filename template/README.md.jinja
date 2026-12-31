@@ -1,5 +1,13 @@
 # {{projectname}}
-
+{% if mirror -%}
+{%- set gh = "https://github.com/" ~ github_repo %}
+{%- set gl = "https://gitlab.pik-potsdam.de/" ~ gitlab_repo %}
+{%- set canonical = gh if primary_host == "github" else gl %}
+{%- set mirror_url = gl if primary_host == "github" else gh %}
+> The canonical repository is <{{ canonical }}>.
+> The copy at <{{ mirror_url }}> is a read-only mirror,
+> so please open issues and pull or merge requests at the canonical repository.
+{% endif %}
 ## Getting started
 
 Install dependencies and set up the development environment

@@ -1,6 +1,7 @@
 projectname:
   type: str
   help: What is your project name
+  validator: "{% if not projectname|regex_search('^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$') %}Use letters, digits, '-', '_' and '.' only, starting and ending with a letter or digit (a valid Python distribution name){% endif %}"
 
 packagename:
   type: str
@@ -39,6 +40,34 @@ dvc_ts01_user:
   when: "{{ use_dvc }}"
   help: "SSH username for ts01 (leave blank to use current system user)"
 
+mirror:
+  type: bool
+  help: "Mirror this repository between GitHub and PIK GitLab? (public repositories only for now)"
+  default: true
+
+primary_host:
+  type: str
+  help: "Which host holds the canonical repository? The other host gets a read-only mirror."
+  default: github
+  choices:
+    GitHub: github
+    PIK GitLab: gitlab
+  when: "{{ mirror }}"
+
+github_repo:
+  type: str
+  help: "GitHub repository as owner/name"
+  default: "pik-ecs/{{ _copier_answers.projectname }}"
+  when: "{{ mirror }}"
+  validator: "{% if not github_repo|regex_search('^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$') %}Expected owner/name, e.g. pik-ecs/my-project{% endif %}"
+
+gitlab_repo:
+  type: str
+  help: "PIK GitLab repository as group/name (subgroups allowed)"
+  default: "mcc-apsis/{{ _copier_answers.projectname }}"
+  when: "{{ mirror }}"
+  validator: "{% if not gitlab_repo|regex_search('^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$') %}Expected group/name, e.g. mcc-apsis/my-project{% endif %}"
+
 use_vscode:
   type: bool
   help: "Do you use VSCode? (if yes write standard config)"
@@ -50,6 +79,8 @@ _exclude:
   - "{% if not use_vscode %}.vscode{% endif %}"
   - "{% if not use_dvc %}hooks/check_dvc_pushed.py{% endif %}"
   - "{% if not use_dvc %}.dvcignore{% endif %}"
+  - "{% if not (mirror and primary_host == 'github') %}.github/workflows/mirror-to-gitlab.yml{% endif %}"
+  - "{% if not mirror %}.github/mirror{% endif %}"
 
 # Copy-time only: during an update, copier runs _tasks inside the project right
 # after force-overwriting it with the new render, and also inside its temporary
@@ -96,6 +127,12 @@ _message_after_copy: |
   committing on main by accident):
     uv run .github/rulesets/protect.py
   (what that does: https://pik-ecs.github.io/ecs-repo-template/choices/branch-protection/)
+
+  {% if mirror %}
+  🔁 Mirroring: after the first commit, set up both repositories and the sync:
+    uv run .github/mirror/setup_mirror.py
+  (what that does: https://pik-ecs.github.io/ecs-repo-template/choices/mirroring/)
+  {% endif %}
 
   {% if use_dvc %}
   📦 DVC Storage Configured:

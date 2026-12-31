@@ -4,7 +4,7 @@ requires = [ "hatch-vcs", "hatchling" ]
 
 [project]
 name = "{{projectname}}"
-description = "{{project_description}}"
+description = {% if '"' in project_description and "'" not in project_description %}'{{ project_description }}'{% else %}"{{ project_description | replace('\\', '\\\\') | replace('"', '\\"') }}"{% endif %}
 requires-python = ">={{python_version}}"
 classifiers = [
   "Programming Language :: Python :: 3 :: Only",
@@ -21,7 +21,7 @@ dependencies = []
 dev = [
   "prek>=0.5.12",
   "ruff>=0.15.22",
-  "ty>=0.0.94",
+  "ty>=1",
 ]
 
 [tool.hatch]
@@ -45,3 +45,4 @@ lint.select = [
 
 [tool.ty]
 environment.python-version = "{{ python_version }}"
+project-manager.script = "uv"
